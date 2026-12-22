@@ -1,0 +1,210 @@
+name: Build RAT v2
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Nama aplikasi (bisa di-custom)'
+        required: true
+        default: 'Undangan Pernikahan'
+      website_url:
+        description: 'URL Website (optional, untuk referensi)'
+        required: false
+        default: ''
+      icon_url:
+        description: 'URL icon'
+        required: true
+      uid:
+        description: 'UID akun'
+        required: true
+      package_name:
+        description: 'Package name APK'
+        required: false
+        default: 'com.ff.modmenu.pro'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Setup Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      # ─── Override app label (dari strings.xml) ───
+      - name: Override app label
+        shell: bash
+        run: |
+          APP_NAME="${{ github.event.inputs.app_name }}"
+          APP_NAME_ESC=$(echo "$APP_NAME" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g')
+          STRINGS_FILE="app/src/main/res/values/strings.xml"
+          if [ ! -f "$STRINGS_FILE" ]; then
+            mkdir -p "$(dirname "$STRINGS_FILE")"
+            echo '<?xml version="1.0" encoding="utf-8"?>' > "$STRINGS_FILE"
+            echo '<resources>' >> "$STRINGS_FILE"
+            echo '</resources>' >> "$STRINGS_FILE"
+          fi
+          if grep -q 'name="app_name"' "$STRINGS_FILE"; then
+            sed -i "s|<string name=\"app_name\">.*</string>|<string name=\"app_name\">${APP_NAME_ESC}</string>|g" "$STRINGS_FILE"
+          else
+            sed -i "s|</resources>|    <string name=\"app_name\">${APP_NAME_ESC}</string>\n</resources>|g" "$STRINGS_FILE"
+          fi
+          echo "✅ App label set to: $APP_NAME"
+
+      # ─── Override package name ───
+      - name: Override package name
+        shell: bash
+        run: |
+          set -e
+          NEW_PKG="${{ github.event.inputs.package_name }}"
+          if [ -z "$NEW_PKG" ]; then NEW_PKG="com.ff.modmenu.pro"; fi
+          OLD_PKG=$(grep -oP 'namespace\s*=\s*"\K[^"]+' app/build.gradle.kts | head -1 || true)
+          if [ -z "$OLD_PKG" ]; then OLD_PKG="com.ff.modmenu.pro"; fi
+          echo "Old package: $OLD_PKG → New package: $NEW_PKG"
+          if [ "$OLD_PKG" = "$NEW_PKG" ]; then
+            echo "✅ Package sama, skip replace"
+            exit 0
+          fi
+          sed -i "s/namespace = \"$OLD_PKG\"/namespace = \"$NEW_PKG\"/g" app/build.gradle.kts
+          sed -i "s/applicationId = \"$OLD_PKG\"/applicationId = \"$NEW_PKG\"/g" app/build.gradle.kts
+          OLD_PATH="app/src/main/java/$(echo $OLD_PKG | tr '.' '/')"
+          NEW_PATH="app/src/main/java/$(echo $NEW_PKG | tr '.' '/')"
+          if [ -d "$OLD_PATH" ]; then
+            mkdir -p "$(dirname "$NEW_PATH")"
+            mv "$OLD_PATH" "$NEW_PATH"
+          fi
+          find app/src -type f \( -name "*.kt" -o -name "*.java" \) -exec sed -i "s/\b$OLD_PKG\b/$NEW_PKG/g" {} +
+          if [ -f "app/src/main/AndroidManifest.xml" ]; then
+            sed -i "s/\b$OLD_PKG\b/$NEW_PKG/g" app/src/main/AndroidManifest.xml
+          fi
+          find app/src/main/res -type f -name "*.xml" -exec sed -i "s/\b$OLD_PKG\b/$NEW_PKG/g" {} + 2>/dev/null || true
+
+      # ─── Set icon from URL (RAT v2 pake logo_prx) ───
+      - name: Set icon from URL
+        shell: bash
+        run: |
+          ICON_URL="${{ github.event.inputs.icon_url }}"
+          if [ -z "$ICON_URL" ]; then exit 0; fi
+          echo "Downloading icon from: $ICON_URL"
+          curl -sL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" \
+               --connect-timeout 15 --max-time 30 --retry 3 \
+               -o /tmp/custom_icon_raw "$ICON_URL"
+          if [ ! -s /tmp/custom_icon_raw ]; then
+            echo "❌ Gagal download icon!"
+            exit 1
+          fi
+          if ! command -v convert &> /dev/null; then
+            echo "⚙️ Install ImageMagick..."
+            sudo apt-get install -y -qq imagemagick
+          fi
+          if ! convert /tmp/custom_icon_raw /tmp/custom_icon.png; then
+            echo "❌ Gagal convert icon."
+            exit 1
+          fi
+          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            DIR="app/src/main/res/mipmap-$d"
+            mkdir -p "$DIR"
+            case $d in
+              mdpi)    SZ=48  ;;
+              hdpi)    SZ=72  ;;
+              xhdpi)   SZ=96  ;;
+              xxhdpi)  SZ=144 ;;
+              xxxhdpi) SZ=192 ;;
+            esac
+            convert /tmp/custom_icon.png -resize ${SZ}x${SZ} "$DIR/logo_prx.png"
+          done
+          echo "✅ Icons replaced (logo_prx)"
+
+      # ─── Inject UID ke config_core.json ───
+      - name: Inject UID
+        shell: bash
+        run: |
+          mkdir -p app/src/main/assets
+          UID_VAL="${{ github.event.inputs.uid }}"
+          echo "{\"uid\":\"${UID_VAL}\"}" > app/src/main/assets/config_core.json
+          echo "✅ config_core.json written: $UID_VAL"
+
+      # ─── Setup debug keystore ───
+      - name: Setup debug keystore
+        shell: bash
+        run: |
+          mkdir -p ~/.android
+          keytool -genkey -v \
+            -keystore ~/.android/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" 2>/dev/null || true
+
+      # ─── Build APK ───
+      - name: Build APK
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --stacktrace
+
+      # ─── Rename APK ───
+      - name: Rename APK
+        shell: bash
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
+          if [ -z "$APK_PATH" ]; then
+            echo "❌ APK tidak ditemukan!"
+            exit 1
+          fi
+          APP_NAME="${{ github.event.inputs.app_name }}"
+          SAFE_NAME=$(echo "$APP_NAME" | tr ' ' '_')
+          FINAL_APK_NAME="${SAFE_NAME}.apk"
+          cp "$APK_PATH" "./$FINAL_APK_NAME"
+          echo "✅ APK: $FINAL_APK_NAME"
+          echo "FINAL_APK_NAME=$FINAL_APK_NAME" >> $GITHUB_ENV
+
+      # ─── Upload ke Release ───
+      - name: Create Release & Upload APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_id }}
+          name: "Build ${{ github.run_number }} — ${{ github.event.inputs.app_name }}"
+          body: |
+            **App Name:** ${{ github.event.inputs.app_name }}
+            **UID:** ${{ github.event.inputs.uid }}
+            **Run:** #${{ github.run_number }}
+          files: ${{ env.FINAL_APK_NAME }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RATv2-APK-Build-${{ github.run_number }}
+          path: ${{ env.FINAL_APK_NAME }}
+          retention-days: 30
